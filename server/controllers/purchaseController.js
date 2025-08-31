@@ -1,7 +1,11 @@
 const Purchase = require('../models/Purchase');
 const Dataset = require('../models/Dataset');
 
-// @desc    Purchase a dataset
+/**
+ * @desc    Create a new purchase record for a dataset
+ * @route   POST /api/purchases/dataset/:id
+ * @access  Private (Buyers only)
+ */
 const createPurchase = async (req, res) => {
   try {
     const datasetId = req.params.datasetId;
@@ -37,24 +41,34 @@ const createPurchase = async (req, res) => {
   }
 };
 
-// @desc    Get all datasets purchased by a user
+/**
+ * @desc    Get all datasets purchased by the logged-in buyer
+ * @route   GET /api/purchases/my-purchases
+ * @access  Private (Buyers only)
+ */
 const getMyPurchases = async (req, res) => {
-  try {
-    const purchases = await Purchase.find({ buyer: req.user.id })
-      .populate({
-        path: 'dataset',
-        select: 'title description category price originalFileName',
-        populate: {
-          path: 'seller',
-          select: 'name'
-        }
-      });
-      
-    res.json(purchases);
-  } catch (error) {
-    console.error('Get purchases error:', error);
-    res.status(500).json({ message: 'Server error fetching purchased datasets.' });
-  }
+    try {
+        // FIX: Populate the nested dataset field with all necessary details, including insights
+        const purchases = await Purchase.find({ buyer: req.user.id })
+            .populate({
+                path: 'dataset',
+                // Add insightCharts and accuracyComparison to the selection
+                select: 'title description originalFileName category seller insightCharts accuracyComparison',
+                populate: {
+                    path: 'seller',
+                    select: 'name'
+                }
+            })
+            .sort({ purchaseDate: -1 });
+
+        res.json(purchases);
+    } catch (error) {
+        res.status(500).json({ message: 'Server error fetching purchases.' });
+    }
 };
 
-module.exports = { createPurchase, getMyPurchases };
+module.exports = {
+    createPurchase,
+    getMyPurchases,
+};
+

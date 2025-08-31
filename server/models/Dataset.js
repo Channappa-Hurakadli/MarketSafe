@@ -58,12 +58,16 @@ const datasetSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['processing', 'anonymized', 'failed'],
+    enum: ['processing','analyzing', 'anonymized', 'failed','complete'],
     default: 'processing'
   },
   anonymizedFilePath: {
     type: String, // Path to the processed, downloadable file
   },
+   insightCharts: {
+    dotPlotPath: { type: String }
+  },
+  accuracyComparison: { type: Object },
 }, {
   timestamps: true,
 });

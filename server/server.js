@@ -1,4 +1,5 @@
 const express = require('express');
+const path = require('path');
 const dotenv = require('dotenv');
 const cors = require('cors');
 const connectDB = require('./config/db');
@@ -23,6 +24,7 @@ app.use('/api/datasets', require('./routes/datasetRoutes'));
 app.use('/api/purchases', require('./routes/purchaseRoutes'));
 app.use('/api/subscriptions', require('./routes/subscriptionRoutes'));
 app.use('/api/seller', require('./routes/sellerRoutes'));
+app.use('/insights', express.static(path.join(__dirname, 'public/insights')));
 
 // Error Middleware
 app.use(notFound);

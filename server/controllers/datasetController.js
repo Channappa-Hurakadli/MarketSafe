@@ -4,7 +4,7 @@ const User = require('../models/User');
 const path = require('path');
 const fs = require('fs');
 const csv = require('csv-parser');
-const { spawn } = require('child_process'); // Import spawn to run Python script
+const { spawn } = require('child_process');
 
 const TIER_LIMITS = {
   basic: 5,
@@ -12,6 +12,11 @@ const TIER_LIMITS = {
   enterprise: Infinity
 };
 
+/**
+ * @desc    Upload a new dataset, check subscription, and trigger the full anonymization and analysis pipeline
+ * @route   POST /api/datasets/upload
+ * @access  Private (Sellers only)
+ */
 const uploadDataset = async (req, res) => {
   try {
     const seller = await User.findById(req.user.id);
@@ -47,41 +52,94 @@ const uploadDataset = async (req, res) => {
 
     seller.subscription.uploadCount += 1;
     await seller.save();
+    
+    // Respond to the user immediately so the frontend doesn't time out
+    res.status(201).json(newDataset);
 
-    // --- Anonymization Integration ---
+    // --- Start Background Processing ---
     const inputPath = path.resolve(newDataset.filePath);
-    const outputPath = path.resolve(req.file.destination, `anonymized-${newDataset._id}.csv`);
+    const anonymizedPath = path.resolve(req.file.destination, `anonymized-${newDataset._id}.csv`);
 
-    // Requirement 1: Execute the Python script with the uploaded file as input
-    const pythonProcess = spawn('python', ['anonymize.py', inputPath, outputPath]);
+    const anonymizeProcess = spawn('python', [path.resolve('./anonymize.py'), inputPath, anonymizedPath]);
+    
+    anonymizeProcess.stderr.on('data', (data) => console.error(`Anonymize Script Error for ${newDataset._id}: ${data}`));
 
-    pythonProcess.stdout.on('data', (data) => console.log(`Python Script: ${data}`));
-    pythonProcess.stderr.on('data', (data) => console.error(`Python Script Error: ${data}`));
-
-    pythonProcess.on('close', async (code) => {
-      if (code === 0) {
-        let dataPoints = 0;
-        fs.createReadStream(outputPath).pipe(csv()).on('data', () => dataPoints++)
-          .on('end', async () => {
-            newDataset.status = 'anonymized';
-            newDataset.anonymizedFilePath = outputPath;
-            newDataset.dataPoints = dataPoints;
-            await newDataset.save();
-            console.log(`Dataset ${newDataset._id} successfully anonymized.`);
-          });
-      } else {
+    anonymizeProcess.on('close', async (code) => {
+      if (code !== 0) {
         newDataset.status = 'failed';
         await newDataset.save();
         console.error(`Anonymization failed for dataset ${newDataset._id}.`);
+        return;
       }
-    });
-    
-    res.status(201).json(newDataset);
 
+      // Anonymization successful, update status and proceed to analysis
+      newDataset.status = 'analyzing';
+      newDataset.anonymizedFilePath = anonymizedPath;
+      
+      // Count datapoints from the anonymized file
+      let dataPoints = 0;
+      fs.createReadStream(anonymizedPath).pipe(csv()).on('data', () => dataPoints++)
+        .on('end', async () => {
+            newDataset.dataPoints = dataPoints;
+            await newDataset.save();
+            console.log(`Dataset ${newDataset._id} successfully anonymized. Starting performance analysis.`);
+
+            // --- Start Performance Analysis ---
+            const insightsDir = path.resolve('./public/insights', newDataset._id.toString());
+            if (!fs.existsSync(insightsDir)) {
+                fs.mkdirSync(insightsDir, { recursive: true });
+            }
+
+            const analysisProcess = spawn('python', [
+                path.resolve('./performance_analyzer.py'),
+                inputPath,
+                anonymizedPath,
+                'Conversion', // Target column for your models
+                insightsDir
+            ]);
+
+            let analysisOutput = '';
+            analysisProcess.stdout.on('data', (data) => {
+                analysisOutput += data.toString();
+            });
+
+            let analysisError = '';
+            analysisProcess.stderr.on('data', (data) => {
+                analysisError += data.toString();
+            });
+
+            analysisProcess.on('close', async (analysisCode) => {
+                if (analysisCode !== 0) {
+                    console.error(`Analysis Script Error for ${newDataset._id}: ${analysisError}`);
+                    newDataset.status = 'failed';
+                    await newDataset.save();
+                    return;
+                }
+                try {
+                    const results = JSON.parse(analysisOutput);
+                    if (results.error) throw new Error(results.error);
+
+                    newDataset.insightCharts.dotPlotPath = results.dotPlotPath;
+                    newDataset.accuracyComparison = results.accuracy_scores;
+                    newDataset.status = 'complete'; // Final success status
+                    await newDataset.save();
+                    console.log(`Performance analysis for dataset ${newDataset._id} completed successfully.`);
+                } catch (e) {
+                    console.error(`Error parsing analysis output for ${newDataset._id}:`, e);
+                    newDataset.status = 'failed';
+                    await newDataset.save();
+                }
+            });
+        });
+    });
   } catch (error) {
+    console.error('Upload Error:', error);
     res.status(500).json({ message: 'Server error during upload initiation.' });
   }
 };
+
+
+// --- All other functions remain unchanged but now operate on the processed data ---
 
 const getMyDatasets = async (req, res) => {
   try {
@@ -92,14 +150,13 @@ const getMyDatasets = async (req, res) => {
   }
 };
 
-// Requirement 2: The anonymized dataset is what gets listed
 const getMarketplaceDatasets = async (req, res) => {
   try {
     const userPurchases = await Purchase.find({ buyer: req.user.id }).select('dataset');
     const purchasedDatasetIds = userPurchases.map(p => p.dataset);
     const datasets = await Dataset.find({
       isListed: true,
-      status: 'anonymized', // Only show fully processed datasets
+      status: 'complete', // Only show datasets that have been fully processed and analyzed
       _id: { $nin: purchasedDatasetIds }
     }).populate('seller', 'name');
     res.json(datasets);
@@ -108,14 +165,16 @@ const getMarketplaceDatasets = async (req, res) => {
   }
 };
 
-// Requirement 3: Preview the ANONYMIZED data
 const previewDataset = async (req, res) => {
     try {
-        await Dataset.findByIdAndUpdate(req.params.id, { $inc: { views: 1 } });
-        const dataset = await Dataset.findById(req.params.id);
-        if (!dataset || dataset.status !== 'anonymized' || !dataset.anonymizedFilePath) {
+        const dataset = await Dataset.findByIdAndUpdate(req.params.id, { $inc: { views: 1 } }, { new: true });
+        if (!dataset || !dataset.anonymizedFilePath) {
             return res.status(404).json({ message: 'Anonymized dataset not found or still processing.' });
         }
+        if (dataset.status === 'processing' || dataset.status === 'analyzing') {
+             return res.status(400).json({ message: 'Dataset is still being processed. Preview not yet available.' });
+        }
+
         const results = [];
         fs.createReadStream(path.resolve(dataset.anonymizedFilePath))
             .pipe(csv())
@@ -132,7 +191,7 @@ const updateDatasetListing = async (req, res) => {
     const dataset = await Dataset.findById(req.params.id);
     if (!dataset) return res.status(404).json({ message: 'Dataset not found' });
     if (dataset.seller.toString() !== req.user.id) return res.status(401).json({ message: 'User not authorized' });
-    if (dataset.status !== 'anonymized') {
+    if (dataset.status !== 'complete') {
       return res.status(400).json({ message: 'Dataset is still processing and cannot be listed.' });
     }
     dataset.isListed = req.body.isListed;
@@ -143,7 +202,6 @@ const updateDatasetListing = async (req, res) => {
   }
 };
 
-// Requirement 3: Download the ANONYMIZED data for buyers
 const downloadDataset = async (req, res) => {
   try {
     const purchaseRecord = await Purchase.findOne({ buyer: req.user.id, dataset: req.params.id });
@@ -159,14 +217,13 @@ const downloadDataset = async (req, res) => {
   }
 };
 
-// Requirement 3: Download the seller's own ANONYMIZED dataset
 const downloadAnonymizedDataset = async (req, res) => {
     try {
         const dataset = await Dataset.findById(req.params.id);
         if (!dataset) return res.status(404).json({ message: 'Dataset not found.' });
         if (dataset.seller.toString() !== req.user.id) return res.status(403).json({ message: 'Access denied.' });
-        if (dataset.status !== 'anonymized' || !dataset.anonymizedFilePath) {
-            return res.status(400).json({ message: 'Anonymized file is not yet available.' });
+        if (dataset.status !== 'complete' || !dataset.anonymizedFilePath) {
+            return res.status(400).json({ message: 'Anonymized file is not yet available for download.' });
         }
         res.download(path.resolve(dataset.anonymizedFilePath), `anonymized_${dataset.originalFileName}`);
     } catch (error) {
@@ -183,3 +240,4 @@ module.exports = {
   downloadDataset,
   downloadAnonymizedDataset,
 };
+
